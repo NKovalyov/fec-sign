@@ -4,6 +4,8 @@ import { DocumentList } from './components/DocumentList';
 import { SigningPanel } from './components/SigningPanel';
 import { StatusBar } from './components/StatusBar';
 import { SetupGuide } from './components/SetupGuide';
+import { PdfViewer } from './components/PdfViewer';
+import { StampPositionManager } from './components/StampPositionManager';
 import {
   CertificateInfo,
   DocumentFile,
@@ -15,6 +17,14 @@ import {
   generateId,
   downloadFile,
 } from './utils/cades';
+import { StampPosition, StampInfo, addStampToPdf, isPdfFile } from './utils/pdf';
+
+interface SavedPosition {
+  id: string;
+  name: string;
+  position: StampPosition;
+  createdAt: string;
+}
 
 function App() {
   const [pluginStatus, setPluginStatus] = useState<'checking' | 'ok' | 'error'>('checking');
@@ -28,10 +38,23 @@ function App() {
   const [progress, setProgress] = useState(0);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [loadingCerts, setLoadingCerts] = useState(false);
+  
+  // Позиция штампа
+  const [stampPosition, setStampPosition] = useState<StampPosition | null>(null);
+  const [savedPositions, setSavedPositions] = useState<SavedPosition[]>([]);
+  const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
+  const [showStampEditor, setShowStampEditor] = useState(false);
 
   // Проверка подключения к CryptoPro
   useEffect(() => {
     checkPlugin();
+    // Загрузка сохранённых позиций из localStorage
+    const saved = localStorage.getItem('stamp-positions');
+    if (saved) {
+      try {
+        setSavedPositions(JSON.parse(saved));
+      } catch {}
+    }
   }, []);
 
   const checkPlugin = async () => {
@@ -48,7 +71,6 @@ function App() {
     }
   };
 
-  // Загрузка сертификатов
   const loadCertificates = async () => {
     setLoadingCerts(true);
     try {
@@ -81,18 +103,29 @@ function App() {
     }
     setDocuments((prev) => [...prev, ...newDocs]);
     setSelectedIds((prev) => [...prev, ...newDocs.map((d) => d.id)]);
+    
+    // Автоматически открываем редактор штампа для первого PDF
+    const firstPdf = newDocs.find((d) => isPdfFile(d.file));
+    if (firstPdf && !activeDocumentId) {
+      setActiveDocumentId(firstPdf.id);
+      setShowStampEditor(true);
+    }
   };
 
-  // Удаление файла
   const handleRemoveFile = (id: string) => {
     setDocuments((prev) => prev.filter((d) => d.id !== id));
     setSelectedIds((prev) => prev.filter((sid) => sid !== id));
+    if (activeDocumentId === id) {
+      setActiveDocumentId(null);
+      setShowStampEditor(false);
+    }
   };
 
-  // Очистить все
   const handleClearAll = () => {
     setDocuments([]);
     setSelectedIds([]);
+    setActiveDocumentId(null);
+    setShowStampEditor(false);
   };
 
   // Подписание всех документов
@@ -116,9 +149,20 @@ function App() {
     setIsSigning(true);
     setProgress(0);
 
+    // Формируем информацию о штампе
+    const stampInfo: StampInfo = {
+      signerName: selectedCert.commonName,
+      organization: selectedCert.organization,
+      date: new Date().toLocaleString('ru-RU'),
+      inn: selectedCert.inn,
+      snils: selectedCert.snils,
+      certificateSerial: selectedCert.serialNumber,
+    };
+
     for (let i = 0; i < docsToSign.length; i++) {
       const doc = docsToSign[i];
       try {
+        // Подписание криптографическое
         let signature: string;
         if (signingMode === 'attached') {
           signature = await signDocumentAttached(doc.content, selectedCert.certificate);
@@ -126,10 +170,24 @@ function App() {
           signature = await signDocument(doc.content, selectedCert.certificate);
         }
 
+        // Если PDF и есть позиция штампа — добавляем визуальный штамп
+        let finalContent = signature;
+        if (isPdfFile(doc.file) && stampPosition) {
+          try {
+            const pdfBytes = await doc.file.arrayBuffer();
+            const stampedPdf = await addStampToPdf(pdfBytes, stampInfo, stampPosition);
+            // Конвертируем в base64 для скачивания
+            finalContent = arrayBufferToBase64(stampedPdf.buffer);
+          } catch (e) {
+            console.warn('Не удалось добавить визуальный штамп:', e);
+            // Продолжаем без визуального штампа
+          }
+        }
+
         setDocuments((prev) =>
           prev.map((d) =>
             d.id === doc.id
-              ? { ...d, signed: true, signedContent: signature, error: undefined }
+              ? { ...d, signed: true, signedContent: finalContent, error: undefined }
               : d
           )
         );
@@ -151,34 +209,68 @@ function App() {
     setSelectedIds([]);
   };
 
+  // Конвертация ArrayBuffer в Base64
+  function arrayBufferToBase64(buffer: ArrayBuffer): string {
+    let binary = '';
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < bytes.byteLength; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  }
+
   // Скачивание подписанного документа
   const handleDownloadSelected = (id: string) => {
     const doc = documents.find((d) => d.id === id);
     if (!doc || !doc.signedContent) return;
 
-    const ext = signingMode === 'detached' ? '.sig' : '.p7m';
-    const filename = doc.name + ext;
-    downloadFile(doc.signedContent, filename, 'application/octet-stream');
+    let ext: string;
+    let mimeType: string;
+    
+    if (isPdfFile(doc.file) && stampPosition) {
+      ext = '.pdf';
+      mimeType = 'application/pdf';
+    } else if (signingMode === 'detached') {
+      ext = '.sig';
+      mimeType = 'application/octet-stream';
+    } else {
+      ext = '.p7m';
+      mimeType = 'application/octet-stream';
+    }
+    
+    const filename = doc.name.replace(/\.[^.]+$/, '') + ext;
+    downloadFile(doc.signedContent, filename, mimeType);
   };
 
   // Скачивание всех подписанных
   const handleDownloadAll = () => {
     const signedDocs = documents.filter((d) => d.signed && d.signedContent);
     signedDocs.forEach((doc) => {
-      const ext = signingMode === 'detached' ? '.sig' : '.p7m';
-      const filename = doc.name + ext;
-      downloadFile(doc.signedContent!, filename, 'application/octet-stream');
+      let ext: string;
+      let mimeType: string;
+      
+      if (isPdfFile(doc.file) && stampPosition) {
+        ext = '.pdf';
+        mimeType = 'application/pdf';
+      } else if (signingMode === 'detached') {
+        ext = '.sig';
+        mimeType = 'application/octet-stream';
+      } else {
+        ext = '.p7m';
+        mimeType = 'application/octet-stream';
+      }
+      
+      const filename = doc.name.replace(/\.[^.]+$/, '') + ext;
+      downloadFile(doc.signedContent!, filename, mimeType);
     });
   };
 
-  // Переключение выбора
   const handleToggleSelect = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((sid) => sid !== id) : [...prev, id]
     );
   };
 
-  // Выбрать все неподписанные
   const handleSelectAll = () => {
     const unsignedIds = documents.filter((d) => !d.signed).map((d) => d.id);
     if (selectedIds.length === unsignedIds.length) {
@@ -186,6 +278,48 @@ function App() {
     } else {
       setSelectedIds(unsignedIds);
     }
+  };
+
+  // Управление позицией штампа
+  const handlePositionChange = (position: StampPosition) => {
+    setStampPosition(position);
+  };
+
+  const handleSavePosition = (name: string) => {
+    if (!stampPosition) return;
+    const newSaved: SavedPosition = {
+      id: generateId(),
+      name,
+      position: { ...stampPosition },
+      createdAt: new Date().toISOString(),
+    };
+    const updated = [...savedPositions, newSaved];
+    setSavedPositions(updated);
+    localStorage.setItem('stamp-positions', JSON.stringify(updated));
+  };
+
+  const handleApplyPosition = (position: StampPosition) => {
+    setStampPosition(position);
+  };
+
+  const handleDeletePosition = (id: string) => {
+    const updated = savedPositions.filter((sp) => sp.id !== id);
+    setSavedPositions(updated);
+    localStorage.setItem('stamp-positions', JSON.stringify(updated));
+  };
+
+  // Получение активного документа для превью
+  const activeDocument = documents.find((d) => d.id === activeDocumentId);
+  const pdfDocuments = documents.filter((d) => isPdfFile(d.file));
+
+  // Информация о штампе для превью
+  const stampInfo: StampInfo = {
+    signerName: selectedCert?.commonName || 'Не выбран сертификат',
+    organization: selectedCert?.organization || '',
+    date: new Date().toLocaleString('ru-RU'),
+    inn: selectedCert?.inn,
+    snils: selectedCert?.snils,
+    certificateSerial: selectedCert?.serialNumber,
   };
 
   return (
@@ -232,14 +366,105 @@ function App() {
               <div className="text-sm text-blue-700">
                 <p className="font-medium mb-1">Инструкция по подписанию</p>
                 <ol className="list-decimal list-inside space-y-1 text-blue-600">
-                  <li>Выберите сертификат из списка ниже</li>
-                  <li>Загрузите документы для подписания (drag & drop или кнопка)</li>
-                  <li>Выберите тип подписи (отсоединённая или присоединённая)</li>
-                  <li>Нажмите «Подписать» — файлы будут подписаны форматом CAdES-BES</li>
+                  <li>Выберите сертификат из списка</li>
+                  <li>Загрузите документы для подписания</li>
+                  <li>Для PDF — разместите визуальный штамп подписи на документе</li>
+                  <li>Сохраните позицию штампа для повторного использования</li>
+                  <li>Выберите тип подписи и нажмите «Подписать»</li>
                   <li>Скачайте подписанные файлы</li>
                 </ol>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* PDF Stamp Editor */}
+        {showStampEditor && activeDocument && isPdfFile(activeDocument.file) && (
+          <div className="mb-6 bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden">
+            <div className="bg-gradient-to-r from-cyan-600 to-cyan-700 px-6 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <i className="fas fa-stamp text-cyan-200 text-xl"></i>
+                <h2 className="text-white font-semibold text-lg">Визуализация штампа подписи</h2>
+              </div>
+              <div className="flex items-center gap-2">
+                {/* Выбор документа для просмотра */}
+                {pdfDocuments.length > 1 && (
+                  <select
+                    value={activeDocumentId || ''}
+                    onChange={(e) => setActiveDocumentId(e.target.value)}
+                    className="text-sm bg-cyan-800/50 text-white border border-cyan-400/30 rounded-md px-2 py-1"
+                  >
+                    {pdfDocuments.map((doc) => (
+                      <option key={doc.id} value={doc.id} className="text-gray-900">
+                        {doc.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  onClick={() => setShowStampEditor(false)}
+                  className="text-white/80 hover:text-white transition-colors"
+                >
+                  <i className="fas fa-times"></i>
+                </button>
+              </div>
+            </div>
+            <div className="p-6">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="lg:col-span-2">
+                  <PdfViewer
+                    file={activeDocument.file}
+                    position={stampPosition}
+                    stampInfo={stampInfo}
+                    onPositionChange={handlePositionChange}
+                    isEditable={true}
+                  />
+                </div>
+                <div>
+                  <StampPositionManager
+                    currentPosition={stampPosition}
+                    onApplyPosition={handleApplyPosition}
+                    onSavePosition={handleSavePosition}
+                    savedPositions={savedPositions}
+                    onDeletePosition={handleDeletePosition}
+                  />
+                </div>
+              </div>
+              
+              {/* Примечание */}
+              <div className="mt-4 bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm text-amber-700">
+                <i className="fas fa-lightbulb text-amber-500 mr-2"></i>
+                <strong>Примечание:</strong> Позиция штампа будет применена ко всем PDF-документам при подписании. 
+                Вы можете сохранить текущую позицию и применить её к другим документам.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Кнопка открытия редактора штампа */}
+        {!showStampEditor && pdfDocuments.length > 0 && (
+          <div className="mb-6">
+            <button
+              onClick={() => {
+                if (!activeDocumentId) {
+                  setActiveDocumentId(pdfDocuments[0].id);
+                }
+                setShowStampEditor(true);
+              }}
+              className="w-full bg-gradient-to-r from-cyan-500 to-cyan-600 hover:from-cyan-600 hover:to-cyan-700 text-white font-medium py-3 px-6 rounded-xl shadow-md transition-all flex items-center justify-center gap-3"
+            >
+              <i className="fas fa-stamp text-lg"></i>
+              <span>
+                {stampPosition 
+                  ? 'Изменить позицию штампа подписи' 
+                  : 'Разместить визуальный штамп подписи'}
+              </span>
+              {stampPosition && (
+                <span className="bg-white/20 text-white text-xs px-2 py-0.5 rounded-full">
+                  Стр. {stampPosition.page}
+                </span>
+              )}
+            </button>
           </div>
         )}
 
@@ -283,11 +508,6 @@ function App() {
           </div>
         </div>
 
-        {/* Setup Guide */}
-        <div className="mt-8">
-          <SetupGuide />
-        </div>
-
         {/* Footer info */}
         <div className="mt-12 border-t border-gray-200 pt-6">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-sm text-gray-600">
@@ -315,18 +535,23 @@ function App() {
             </div>
             <div className="flex items-start gap-3">
               <div className="w-8 h-8 bg-purple-100 rounded-lg flex items-center justify-center flex-shrink-0">
-                <i className="fas fa-server text-purple-600 text-sm"></i>
+                <i className="fas fa-stamp text-purple-600 text-sm"></i>
               </div>
               <div>
-                <p className="font-medium text-gray-800">CryptoPro CSP 5</p>
+                <p className="font-medium text-gray-800">Визуальный штамп</p>
                 <p className="text-xs text-gray-500">
-                  Криптографический провайдер с поддержкой ГОСТ алгоритмов
+                  Визуализация подписи на PDF с настраиваемой позицией
                 </p>
               </div>
             </div>
           </div>
         </div>
       </main>
+
+      {/* Setup Guide */}
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-8">
+        <SetupGuide />
+      </div>
     </div>
   );
 }
