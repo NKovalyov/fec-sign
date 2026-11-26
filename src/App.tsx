@@ -177,7 +177,7 @@ function App() {
             const pdfBytes = await doc.file.arrayBuffer();
             const stampedPdf = await addStampToPdf(pdfBytes, stampInfo, stampPosition);
             // Конвертируем в base64 для скачивания
-            finalContent = arrayBufferToBase64(stampedPdf.buffer);
+            finalContent = arrayBufferToBase64(stampedPdf.buffer as ArrayBuffer);
           } catch (e) {
             console.warn('Не удалось добавить визуальный штамп:', e);
             // Продолжаем без визуального штампа
